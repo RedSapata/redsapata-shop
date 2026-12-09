@@ -61,6 +61,26 @@ createServer(async(req,res)=>{
   res.writeHead(401,{'WWW-Authenticate':'Basic realm="Voucher staging"','Cache-Control':'no-store'});return res.end('Test access required');
  }
  // Authenticated, read-only helloCash diagnostic. Never return voucher records or tokens.
+ // OAuth capability discovery only. No credentials are sent and no client is registered.
+ if(req.method==='GET' && u.pathname==='/api/hellocash/oauth-check'){
+  const origin='https://myhellocash.com';
+  const paths=['/.well-known/oauth-protected-resource/mcp/hellocash-api','/.well-known/oauth-protected-resource','/.well-known/oauth-authorization-server','/.well-known/openid-configuration'];
+  const results=await Promise.all(paths.map(async path=>{
+   try{
+    const response=await fetch(origin+path,{headers:{Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(8000)});
+    const result={path,http_status:response.status};
+    if(response.ok && response.headers.get('content-type')?.includes('json')){
+     const data=await response.json();
+     for(const field of ['resource','issuer','authorization_endpoint','token_endpoint','registration_endpoint','authorization_servers','grant_types_supported','code_challenge_methods_supported','scopes_supported','token_endpoint_auth_methods_supported','client_id_metadata_document_supported']){
+      const value=data[field];
+      if(typeof value==='string'||typeof value==='boolean'||(Array.isArray(value)&&value.every(x=>typeof x==='string')))result[field]=value;
+     }
+    }else if(response.body)await response.body.cancel();
+    return result;
+   }catch{return {path,status:'unavailable'};}
+  }));
+  return send(res,200,{mode:'public_metadata_only',mcp_url:origin+'/mcp/hellocash-api',results});
+ }
  if(req.method==='GET' && u.pathname==='/api/hellocash/check'){
   const token=(process.env.HELLOCASH_API_TOKEN||'').trim().replace(/^Bearer\s+/i,'');
   if(!token)return send(res,200,{status:'not_configured',message:'HELLOCASH_API_TOKEN in Render hinterlegen.'});
