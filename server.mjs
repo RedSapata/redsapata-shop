@@ -1,7 +1,7 @@
 // Test-only Mollie integration. Node >= 22.13, persistent local SQLite.
 // No vouchers are issued or emails sent by this prototype.
 import {createServer} from 'node:http';
-import {randomUUID, timingSafeEqual} from 'node:crypto';
+import {randomUUID, timingSafeEqual, randomBytes, createHash} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 
@@ -13,6 +13,53 @@ const password=process.env.STAGING_PASSWORD || '';
 if(password.length<16) throw new Error('STAGING_PASSWORD must be at least 16 characters.');
 const expectedAuth=Buffer.from('Basic '+Buffer.from('tester:'+password).toString('base64'));
 function authorized(req){const actual=Buffer.from(req.headers.authorization||'');return actual.length===expectedAuth.length&&timingSafeEqual(actual,expectedAuth)}
+// Isolated OAuth proof of concept: no write calls, secrets only in process memory.
+const hcResource='https://myhellocash.com/mcp/hellocash-api';
+const hcCallback=base.origin+'/api/hellocash/oauth/callback';
+let hcClient=null,hcPending=null,hcTokens=null,hcBusy=false;
+async function hcJson(url,options={}){
+ const response=await fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(12000)});
+ if(!response.ok){if(response.body)await response.body.cancel();throw Error('HTTP '+response.status);}
+ return response.json();
+}
+function hcTokenRequest(values){return hcJson('https://myhellocash.com/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams(values)});}
+function hcStoreTokens(data){
+ if(typeof data.access_token!=='string'||!data.access_token||String(data.token_type).toLowerCase()!=='bearer')throw Error('Invalid token response');
+ hcTokens={access:data.access_token,refresh:typeof data.refresh_token==='string'?data.refresh_token:hcTokens?.refresh||null,expires:Date.now()+((Number(data.expires_in)||300)*1000),scope:typeof data.scope==='string'?data.scope:null};
+}
+async function hcMcpReadCheck(){
+ if(!hcTokens)throw Error('OAuth not connected');
+ if(Date.now()>hcTokens.expires-30000){
+  if(!hcTokens.refresh)throw Error('Reconnect required');
+  hcStoreTokens(await hcTokenRequest({grant_type:'refresh_token',client_id:hcClient,refresh_token:hcTokens.refresh,resource:hcResource}));
+ }
+ let session=null,protocol='2025-03-26';
+ async function rpc(method,params,id){
+  const headers={Authorization:'Bearer '+hcTokens.access,'Content-Type':'application/json',Accept:'application/json, text/event-stream','MCP-Protocol-Version':protocol};
+  if(session)headers['Mcp-Session-Id']=session;
+  const response=await fetch(hcResource,{method:'POST',headers,body:JSON.stringify({jsonrpc:'2.0',method,params,...(id===undefined?{}:{id})}),redirect:'error',signal:AbortSignal.timeout(12000)});
+  if(!response.ok){if(response.body)await response.body.cancel();throw Error('MCP HTTP '+response.status);}
+  session=response.headers.get('mcp-session-id')||session;
+  if(id===undefined){if(response.body)await response.body.cancel();return null;}
+  let data;
+  if(response.headers.get('content-type')?.includes('text/event-stream')){
+   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';
+   try{while(true){const {done,value}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});if(buffer.length>1000000)throw Error('MCP reply too large');let boundary;while((boundary=buffer.search(/\r?\n\r?\n/))>=0){const sep=buffer.slice(boundary).match(/^\r?\n\r?\n/)[0];const event=buffer.slice(0,boundary);buffer=buffer.slice(boundary+sep.length);const payload=event.split(/\r?\n/).filter(x=>x.startsWith('data:')).map(x=>x.slice(5).trimStart()).join('\n');if(payload){const parsed=JSON.parse(payload);if(parsed.id===id){data=parsed;break;}}}if(data)break;}}finally{await reader.cancel().catch(()=>{});}
+  }else data=await response.json();
+  if(!data||data.id!==id||data.error)throw Error('MCP RPC failed');
+  return data.result;
+ }
+ const init=await rpc('initialize',{protocolVersion:protocol,capabilities:{},clientInfo:{name:'RedSapata Shop Test',version:'0.1.0'}},1);
+ if(typeof init?.protocolVersion!=='string')throw Error('MCP protocol missing');protocol=init.protocolVersion;
+ await rpc('notifications/initialized',{},undefined);
+ let cursor,tools=[],pages=0;
+ do{const page=await rpc('tools/list',cursor?{cursor}:{},2+pages);tools.push(...(page?.tools||[]));cursor=page?.nextCursor;pages++;}while(cursor&&pages<10);
+ const readTool=tools.find(t=>t.name==='list-vouchers-tool'||t.name==='list_vouchers_tool');
+ const writeTool=tools.some(t=>t.name==='issue-voucher-tool'||t.name==='issue_voucher_tool');
+ let readOk=false;
+ if(readTool){const result=await rpc('tools/call',{name:readTool.name,arguments:{limit:1}},99);readOk=!!result&&!result.isError;}
+ return {status:readOk?'voucher_read_test_ok':'voucher_read_not_confirmed',refresh_token_received:!!hcTokens.refresh,voucher_issue_tool_listed:writeTool,write_access_tested:false,storage:'memory_only',mode:'read_only_test'};
+}
 const methods=(process.env.MOLLIE_METHODS || 'creditcard,eps').split(',').map(s=>s.trim());
 if(!methods.length || methods.some(m=>!['creditcard','eps','paypal','applepay'].includes(m))) throw new Error('Only approved immediate online methods allowed.');
 const db=new DatabaseSync(process.env.DB_PATH || 'orders.sqlite');
@@ -62,6 +109,36 @@ createServer(async(req,res)=>{
  }
  // Authenticated, read-only helloCash diagnostic. Never return voucher records or tokens.
  // OAuth capability discovery only. No credentials are sent and no client is registered.
+ // Password-protected OAuth setup; user explicitly initiates consent with a same-origin POST.
+ if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth'){
+  return send(res,200,'<!doctype html><html lang="de"><meta charset="utf-8"><title>helloCash OAuth Test</title><h1>helloCash MCP verbinden</h1><p>Nur Verbindungstest. Bitte bei helloCash Nur lesen wählen. Keine echten Gutscheine.</p><form method="post" action="/api/hellocash/oauth/start"><button>Mit helloCash verbinden</button></form><p><a href="/api/hellocash/oauth/status">Verbindung prüfen</a></p></html>','text/html; charset=utf-8');
+ }
+ if(req.method==='POST'&&u.pathname==='/api/hellocash/oauth/start'){
+  if(req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
+  if(hcBusy)return send(res,409,{error:'OAuth setup busy'});
+  hcBusy=true;
+  try{
+   if(!hcClient){const client=await hcJson('https://myhellocash.com/oauth/register',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({client_name:'RedSapata Shop Test',redirect_uris:[hcCallback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});if(typeof client.client_id!=='string'||!client.client_id)throw Error('Client registration failed');hcClient=client.client_id;}
+   const state=randomBytes(32).toString('base64url'),verifier=randomBytes(48).toString('base64url');
+   hcPending={state,verifier,expires:Date.now()+600000};
+   const auth=new URL('https://myhellocash.com/oauth/authorize');
+   auth.search=new URLSearchParams({response_type:'code',client_id:hcClient,redirect_uri:hcCallback,state,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',resource:hcResource}).toString();
+   res.writeHead(303,{Location:auth.href,'Set-Cookie':'hc_oauth_state='+state+'; Path=/api/hellocash/oauth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});return res.end();
+  }catch{return send(res,502,{status:'oauth_client_registration_failed'});}finally{hcBusy=false;}
+ }
+ if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth/callback'){
+  const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith('hc_oauth_state='))?.slice(15);
+  const state=u.searchParams.get('state'),code=u.searchParams.get('code');
+  if(!hcPending||Date.now()>hcPending.expires||state!==hcPending.state||cookie!==state||!code||u.searchParams.has('error'))return send(res,400,{status:'oauth_callback_invalid_or_denied',message:'Start a fresh connection.'});
+  const pending=hcPending;hcPending=null;
+  try{hcStoreTokens(await hcTokenRequest({grant_type:'authorization_code',client_id:hcClient,code,redirect_uri:hcCallback,code_verifier:pending.verifier,resource:hcResource}));res.writeHead(303,{Location:'/api/hellocash/oauth/status','Set-Cookie':'hc_oauth_state=; Path=/api/hellocash/oauth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=0','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});return res.end();}catch{return send(res,502,{status:'oauth_token_exchange_failed'});}
+ }
+ if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth/status'){
+  if(!hcTokens)return send(res,200,{status:'not_connected',mode:'read_only_test'});
+  if(hcBusy)return send(res,409,{status:'busy'});
+  hcBusy=true;
+  try{return send(res,200,await hcMcpReadCheck());}catch(e){return send(res,200,{status:'oauth_connected_mcp_read_not_confirmed',refresh_token_received:!!hcTokens.refresh,write_access_tested:false,mode:'read_only_test'});}finally{hcBusy=false;}
+ }
  if(req.method==='GET' && u.pathname==='/api/hellocash/oauth-check'){
   const origin='https://myhellocash.com';
   const paths=['/.well-known/oauth-protected-resource/mcp/hellocash-api','/.well-known/oauth-protected-resource','/.well-known/oauth-authorization-server','/.well-known/openid-configuration'];
