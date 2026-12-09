@@ -1,14 +1,18 @@
 // Test-only Mollie integration. Node >= 22.13, persistent local SQLite.
 // No vouchers are issued or emails sent by this prototype.
 import {createServer} from 'node:http';
-import {randomUUID} from 'node:crypto';
+import {randomUUID, timingSafeEqual} from 'node:crypto';
 import {readFileSync} from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 
 const key=process.env.MOLLIE_API_KEY || '';
 if(!key.startsWith('test_')) throw new Error('A Mollie TEST API key is required; live keys are refused.');
-const base=new URL(process.env.PUBLIC_BASE_URL || 'http://localhost:3000');
+const base=new URL(process.env.PUBLIC_BASE_URL || process.env.RENDER_EXTERNAL_URL || 'http://localhost:3000');
 if(base.protocol!=='https:' || base.username || base.password || base.pathname!=='/' || base.search || base.hash) throw new Error('PUBLIC_BASE_URL must be an HTTPS origin reachable by Mollie.');
+const password=process.env.STAGING_PASSWORD || '';
+if(password.length<16) throw new Error('STAGING_PASSWORD must be at least 16 characters.');
+const expectedAuth=Buffer.from('Basic '+Buffer.from('tester:'+password).toString('base64'));
+function authorized(req){const actual=Buffer.from(req.headers.authorization||'');return actual.length===expectedAuth.length&&timingSafeEqual(actual,expectedAuth)}
 const methods=(process.env.MOLLIE_METHODS || 'creditcard,eps').split(',').map(s=>s.trim());
 if(!methods.length || methods.some(m=>!['creditcard','eps','paypal','applepay'].includes(m))) throw new Error('Only approved immediate online methods allowed.');
 const db=new DatabaseSync(process.env.DB_PATH || 'orders.sqlite');
@@ -45,6 +49,10 @@ async function reconcile(row){
 createServer(async(req,res)=>{
  try{
  const u=new URL(req.url,'http://localhost');
+ if(req.method==='GET' && u.pathname==='/health')return send(res,200,{status:'ok',mode:'test'});
+ if(!(req.method==='POST' && u.pathname==='/api/mollie/webhook')&&!authorized(req)){
+  res.writeHead(401,{'WWW-Authenticate':'Basic realm="Voucher staging"','Cache-Control':'no-store'});return res.end('Test access required');
+ }
  if(req.method==='GET' && u.pathname==='/')return send(res,200,page,'text/html; charset=utf-8');
  if(req.method==='POST' && u.pathname==='/api/checkout'){
   if(req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
