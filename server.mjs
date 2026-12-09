@@ -211,6 +211,53 @@ createServer(async(req,res)=>{
    return send(res,200,{status:response.ok?'read_access_ok':'read_access_not_confirmed',http_status:response.status,mode:'read_only',...hints,error_code:errorCode});
   }catch{return send(res,200,{status:'connection_failed',mode:'read_only',...hints});}
  }
+ // Independent, password-protected one-euro live payment diagnostic.
+ // Never fulfills an order or writes to helloCash. Mollie is the record of payment.
+ if(u.pathname==='/internal/live-test'||u.pathname==='/internal/live-test/start'||u.pathname==='/internal/live-test/status'){
+  const liveKey=(process.env.MOLLIE_LIVE_TEST_KEY||'').trim();
+  if(!liveKey.startsWith('live_'))return send(res,503,{status:'live_test_disabled',message:'Configure MOLLIE_LIVE_TEST_KEY separately from the sandbox key.'});
+  const shell=(inner)=>'<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Interner Mollie-Echtgeldtest</title><body style="font:16px/1.5 system-ui,sans-serif;max-width:680px;margin:40px auto;padding:20px"><h1>Interner Mollie-Echtgeldtest</h1>'+inner+'<p><a href="/internal/live-test">Zur Testübersicht</a> · <a href="/">Zum bisherigen Testshop</a></p></body></html>';
+  const safe=s=>String(s).replace(/[&<>"']/g,x=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
+  const liveApi=async(path,payload,idem)=>{
+   const headers={Authorization:'Bearer '+liveKey,Accept:'application/json'};
+   if(payload)headers['Content-Type']='application/json';
+   if(idem)headers['Idempotency-Key']=idem;
+   const response=await fetch('https://api.mollie.com/v2/'+path,{method:payload?'POST':'GET',headers,body:payload?JSON.stringify(payload):undefined,redirect:'error',signal:AbortSignal.timeout(15000)});
+   if(!response.ok){if(response.body)await response.body.cancel();throw Error('Mollie HTTP '+response.status);}
+   return response.json();
+  };
+  if(req.method==='GET'&&u.pathname==='/internal/live-test'){
+   const nonce=randomBytes(32).toString('base64url');
+   res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'same-origin','X-Content-Type-Options':'nosniff','Content-Security-Policy':"default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",'Set-Cookie':'__Host-live_test='+nonce+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=600'});
+   return res.end(shell('<p><strong>Achtung: 1,00 EUR echtes Geld.</strong> Ausschließlich interner Zahlungstest, kein Kauf und kein einlösbarer Gutschein. Keine E-Mail, keine automatische Rückerstattung. Transaktion danach in Mollie prüfen und manuell erstatten; Gebühren können anfallen.</p><form method="post" action="/internal/live-test/start"><input type="hidden" name="csrf" value="'+nonce+'"><label><input type="checkbox" required name="confirm" value="yes"> Ich möchte eine echte 1-Euro-Testzahlung vorbereiten.</label><p><button>Einmaligen Checkout vorbereiten</button></p></form><hr><form method="get" action="/internal/live-test/status"><label>Test-Zahlungs-ID aus Mollie <input name="id" required placeholder="tr_..."></label><button>Prüfen</button></form>'));
+  }
+  if(req.method==='POST'&&u.pathname==='/internal/live-test/start'){
+   if(req.headers.origin&&req.headers.origin!=='null'&&req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
+   if(!req.headers['content-type']?.startsWith('application/x-www-form-urlencoded'))return send(res,415,{error:'Form required'});
+   const f=new URLSearchParams(await body(req)),nonce=f.get('csrf')||'';
+   const cookie=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('__Host-live_test='))?.slice('__Host-live_test='.length)||'';
+   if(f.get('confirm')!=='yes'||! /^[A-Za-z0-9_-]{43}$/.test(nonce)||nonce!==cookie)return send(res,403,{error:'Test confirmation missing or expired'});
+   try{
+    const p=await liveApi('payments',{amount:{currency:'EUR',value:'1.00'},description:'RedSapata interner Echtgeldtest – kein Gutscheinverkauf',redirectUrl:base.origin+'/internal/live-test/status',metadata:{purpose:'redsapata_internal_live_test_v1'},locale:'de_AT',method:methods},createHash('sha256').update('live-test:'+nonce).digest('hex'));
+    if(p.mode!=='live'||p.amount?.value!=='1.00'||p.amount?.currency!=='EUR'||!/^tr_[a-zA-Z0-9]+$/.test(p.id)||!p._links?.checkout?.href)throw Error('Invalid live test response');
+    const checkout=new URL(p._links.checkout.href);if(checkout.protocol!=='https:'||!(checkout.hostname==='mollie.com'||checkout.hostname.endsWith('.mollie.com')))throw Error('Invalid checkout URL');
+    res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','Referrer-Policy':'no-referrer','X-Content-Type-Options':'nosniff','Set-Cookie':['__Host-live_test=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0','__Host-live_payment='+p.id+'; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=3600']});
+    return res.end(shell('<p>Checkout vorbereitet. Es wurde noch kein Geld abgebucht.</p><p>Zahlungs-ID: <code>'+safe(p.id)+'</code> (bitte notieren).</p><p><a href="'+safe(checkout.href)+'">Jetzt bei Mollie tatsächlich 1,00 EUR bezahlen</a></p><p>Nur einmal bezahlen. Bei Fehlern zuerst im Mollie-Dashboard prüfen.</p>'));
+   }catch(e){return send(res,502,{status:'live_checkout_not_confirmed',message:'Vor erneutem Versuch Mollie-Dashboard prüfen.',detail:/^Mollie HTTP \d{3}$/.test(e.message)?e.message:undefined});}
+  }
+  if(req.method==='GET'&&u.pathname==='/internal/live-test/status'){
+   const cookie=(req.headers.cookie||'').split(';').map(s=>s.trim()).find(s=>s.startsWith('__Host-live_payment='))?.slice('__Host-live_payment='.length)||'';
+   const id=u.searchParams.get('id')||cookie;
+   if(!/^tr_[a-zA-Z0-9]+$/.test(id))return send(res,400,{error:'Bitte Test-Zahlungs-ID aus Mollie eingeben.'});
+   try{
+    const p=await liveApi('payments/'+encodeURIComponent(id));
+    if(p.id!==id||p.mode!=='live'||p.amount?.currency!=='EUR'||p.amount?.value!=='1.00'||p.metadata?.purpose!=='redsapata_internal_live_test_v1')return send(res,404,{error:'No matching internal test payment'});
+    const state=p.status==='paid'?'Echtgeldzahlung von Mollie bestätigt.': 'Zahlung nicht als bezahlt bestätigt.';
+    return send(res,200,shell('<p><strong>'+state+'</strong></p><p>Zahlungsstatus: '+safe(p.status)+' · 1,00 EUR · '+safe(id)+'</p><p>Kein Gutschein ausgestellt. Bitte Zahlung im <a href="https://my.mollie.com/dashboard">Mollie-Dashboard</a> prüfen und gegebenenfalls erstatten.</p>'),'text/html; charset=utf-8');
+   }catch{return send(res,502,{status:'live_payment_status_not_confirmed',message:'Bitte im Mollie-Dashboard prüfen.'});}
+  }
+  return send(res,405,{error:'Method not allowed'});
+ }
  if(req.method==='GET' && u.pathname==='/')return send(res,200,page,'text/html; charset=utf-8');
  if(req.method==='POST' && u.pathname==='/api/checkout'){
   if(req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
