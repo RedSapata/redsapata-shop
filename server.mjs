@@ -17,6 +17,11 @@ const methods=(process.env.MOLLIE_METHODS || 'creditcard,eps').split(',').map(s=
 if(!methods.length || methods.some(m=>!['creditcard','eps','paypal','applepay'].includes(m))) throw new Error('Only approved immediate online methods allowed.');
 const db=new DatabaseSync(process.env.DB_PATH || 'orders.sqlite');
 db.exec("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, cents INTEGER NOT NULL, payment_id TEXT UNIQUE, state TEXT NOT NULL, created_at TEXT NOT NULL)");
+db.exec("CREATE TABLE IF NOT EXISTS simulated_vouchers (order_id TEXT PRIMARY KEY REFERENCES orders(id), code TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL, created_at TEXT NOT NULL)");
+function simulateVoucher(orderId){
+ db.prepare("INSERT OR IGNORE INTO simulated_vouchers(order_id,code,cents,created_at) SELECT id,?,cents,? FROM orders WHERE id=? AND state='paid_test_only'").run('TEST-'+randomUUID().toUpperCase(),new Date().toISOString(),orderId);
+ return db.prepare('SELECT code,cents FROM simulated_vouchers WHERE order_id=?').get(orderId);
+}
 const html=readFileSync(new URL('./index.html',import.meta.url),'utf8');
 const formScript="<script>form.addEventListener('submit',async e=>{e.preventDefault();e.stopImmediatePropagation();if(!form.reportValidity()||submit.disabled)return;submit.disabled=true;status.textContent='Mollie-Testzahlung wird vorbereitet…';try{const r=await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cents:amount()})});const d=await r.json();if(!r.ok)throw Error(d.error||'Checkout fehlgeschlagen');location.assign(d.checkoutUrl)}catch(e){status.textContent=e.message;submit.disabled=false}},true);</script>";
 const page=html.replace('</body>',formScript+'</body>').replace('Testansicht – kein Verkauf, keine echte Zahlung. Bitte keine echten Kundendaten eingeben.','Mollie-Testmodus – keine echte Zahlung, kein Versand. Bitte ausschließlich Testdaten eingeben.');
@@ -44,7 +49,9 @@ async function reconcile(row){
  const state=p.status==='paid'?'paid_test_only':['failed','canceled','expired'].includes(p.status)?p.status:'pending';
  // Never reverse a confirmed test payment on out-of-order notifications.
  db.prepare("UPDATE orders SET state=? WHERE id=? AND state!='paid_test_only'").run(state,row.id);
- return db.prepare('SELECT state FROM orders WHERE id=?').get(row.id).state;
+ const current=db.prepare('SELECT state FROM orders WHERE id=?').get(row.id).state;
+ if(current==='paid_test_only')simulateVoucher(row.id);
+ return current;
 }
 createServer(async(req,res)=>{
  try{
@@ -107,7 +114,9 @@ createServer(async(req,res)=>{
   if(!row)return send(res,404,{error:'Unknown order'});
   const state=await reconcile(row);
   const label=state==='paid_test_only'?'Testzahlung bestätigt – kein echter Gutschein ausgestellt.':['failed','canceled','expired'].includes(state)?'Testzahlung nicht abgeschlossen.':'Testzahlung noch nicht bestätigt. Bitte später aktualisieren.';
-  return send(res,200,'<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mollie-Test</title><h1>'+label+'</h1><p>Es wird nichts versandt.</p><a href="/">Zurück</a></html>','text/html; charset=utf-8');
+  const simulated=state==='paid_test_only'?simulateVoucher(row.id):null;
+  const voucher=simulated?'<section style="border:2px dashed #555;padding:24px;max-width:560px"><strong>TESTGUTSCHEIN – NICHT EINLÖSBAR</strong><h2>'+euro(simulated.cents)+' EUR</h2><p>Simulierter Code: <code>'+simulated.code+'</code></p><p>Keine Registrierung in helloCash. Keine Rechnung. Keine E-Mail.</p></section>':'';
+  return send(res,200,'<!doctype html><html lang="de"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Mollie-Test</title><body style="font:16px/1.5 system-ui,sans-serif;max-width:720px;margin:32px auto;padding:16px"><h1>'+label+'</h1>'+voucher+'<p>Es wird nichts versandt.</p><a href="/">Zurück</a></body></html>','text/html; charset=utf-8');
  }
  return send(res,404,{error:'Not found'});
  }catch(e){console.error('Test checkout request failed:',e.message);return send(res,502,{error:'Testzahlung derzeit nicht verfügbar.'})}
