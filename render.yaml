@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: redsapata-shop-test
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: main
+    buildCommand: node --check server.mjs
+    startCommand: node server.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "24.22.1"
+      - key: SKIP_INSTALL_DEPS
+        value: "true"
+      - key: MOLLIE_API_KEY
+        sync: false
+      - key: STAGING_PASSWORD
+        sync: false
+      - key: MOLLIE_METHODS
+        value: "creditcard,eps"
+      - key: DB_PATH
+        value: /tmp/redsapata-test.sqlite
