@@ -19,7 +19,27 @@ const hcCallback=base.origin+'/api/hellocash/oauth/callback';
 let hcClient=null,hcPending=null,hcTokens=null,hcBusy=false;
 async function hcJson(url,options={}){
  const response=await fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(12000)});
- if(!response.ok){if(response.body)await response.body.cancel();throw Error('HTTP '+response.status);}
+ if(!response.ok){
+  const err=new Error('HTTP '+response.status);
+  err.httpStatus=response.status;
+  if(url==='https://myhellocash.com/oauth/register'){
+   err.responseType=response.headers.get('content-type')?.split(';')[0]||'unknown';
+   if(err.responseType==='application/json'||err.responseType.endsWith('+json')){
+    try{
+     const data=await response.json();
+     const allowed=['invalid_redirect_uri','invalid_client_metadata','invalid_client','invalid_request','unauthorized_client','unsupported_grant_type','unsupported_response_type','access_denied','server_error','temporarily_unavailable','invalid_scope','invalid_target','registration_not_supported','invalid_software_statement','unapproved_software_statement','forbidden'];
+     err.oauthError=allowed.includes(data.error)?data.error:null;
+     // Report only diagnostic keywords from provider text; never return raw provider bodies or credentials.
+     const desc=typeof data.error_description==='string'?data.error_description:'';
+     const terms=['redirect_uri','redirect URI','redirect_uris','callback','allowlist','whitelist','domain','HTTPS','application_type','client_name','grant_types','response_types','token_endpoint_auth_method','scope','registration','rate limit','not allowed','required','unsupported'];
+     err.hints=terms.filter(t=>desc.toLowerCase().includes(t.toLowerCase()));
+     // The registration request carries only public metadata; safe short error text for standard OAuth errors.
+     if(err.oauthError&&desc.length<=300&&/^[a-zA-Z0-9 .,:;_()'"/-]*$/.test(desc)&&!/(token|secret|password|credential|bearer|authorization code)\s*[:=]/i.test(desc)&&!/[A-Za-z0-9_-]{32,}/.test(desc))err.description=desc;
+    }catch{}
+   }else if(response.body)await response.body.cancel();
+  }else if(response.body)await response.body.cancel();
+  throw err;
+ }
  return response.json();
 }
 function hcTokenRequest(values){return hcJson('https://myhellocash.com/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded',Accept:'application/json'},body:new URLSearchParams(values)});}
@@ -125,13 +145,13 @@ createServer(async(req,res)=>{
   if(hcBusy)return send(res,409,{error:'OAuth setup busy'});
   hcBusy=true;
   try{
-   if(!hcClient){const client=await hcJson('https://myhellocash.com/oauth/register',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({client_name:'RedSapata Shop Test',redirect_uris:[hcCallback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});if(typeof client.client_id!=='string'||!client.client_id)throw Error('Client registration failed');hcClient=client.client_id;}
+   if(!hcClient){const client=await hcJson('https://myhellocash.com/oauth/register',{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json'},body:JSON.stringify({client_name:'RedSapata Shop Test',application_type:'web',redirect_uris:[hcCallback],grant_types:['authorization_code','refresh_token'],response_types:['code'],token_endpoint_auth_method:'none'})});if(typeof client.client_id!=='string'||!client.client_id)throw Error('Client registration failed');hcClient=client.client_id;}
    const state=randomBytes(32).toString('base64url'),verifier=randomBytes(48).toString('base64url');
    hcPending={state,verifier,expires:Date.now()+600000};
    const auth=new URL('https://myhellocash.com/oauth/authorize');
    auth.search=new URLSearchParams({response_type:'code',client_id:hcClient,redirect_uri:hcCallback,state,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',resource:hcResource}).toString();
    res.writeHead(303,{Location:auth.href,'Set-Cookie':['hc_oauth_state='+state+'; Path=/api/hellocash/oauth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600','__Host-hc_oauth_start=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0'],'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});return res.end();
-  }catch{return send(res,502,{status:'oauth_client_registration_failed'});}finally{hcBusy=false;}
+  }catch(e){return send(res,502,{status:'oauth_client_registration_failed',http_status:e.httpStatus||null,oauth_error:e.oauthError||null,response_type:e.responseType||null,hints:e.hints||[],description:e.description||null,transport_error:e.name==='TimeoutError'?'timeout':e instanceof TypeError?'network_or_redirect_error':null,callback:hcCallback});}finally{hcBusy=false;}
  }
  if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth/callback'){
   const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith('hc_oauth_state='))?.slice(15);
