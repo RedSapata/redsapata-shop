@@ -55,13 +55,30 @@ createServer(async(req,res)=>{
  }
  // Authenticated, read-only helloCash diagnostic. Never return voucher records or tokens.
  if(req.method==='GET' && u.pathname==='/api/hellocash/check'){
-  const token=process.env.HELLOCASH_API_TOKEN;
+  const token=(process.env.HELLOCASH_API_TOKEN||'').trim().replace(/^Bearer\s+/i,'');
   if(!token)return send(res,200,{status:'not_configured',message:'HELLOCASH_API_TOKEN in Render hinterlegen.'});
+  // JWT payload hints are unverified and only used for diagnostics, never authorization.
+  let tokenHint='unknown_format', expired=null, voucherScope=null;
+  try{
+   const parts=token.split('.');
+   if(parts.length===3){
+    const claims=JSON.parse(Buffer.from(parts[1],'base64url').toString('utf8'));
+    const hasScopes=Object.prototype.hasOwnProperty.call(claims,'scopes');
+    tokenHint=hasScopes?'scoped_token':'legacy_token_possible';
+    if(typeof claims.exp==='number')expired=claims.exp<=Date.now()/1000;
+    const scopes=Array.isArray(claims.scopes)?claims.scopes:typeof claims.scopes==='string'?claims.scopes.split(/[ ,]+/):null;
+    if(scopes)voucherScope=scopes.some(s=>['*','all','vouchers:read','vouchers:write'].includes(s));
+   }
+  }catch{}
+  const hints={token_hint:tokenHint,expired_hint:expired,voucher_scope_hint:voucherScope};
   try{
    const response=await fetch('https://myhellocash.com/api/v2/vouchers',{method:'GET',headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(10000)});
-   if(response.body)await response.body.cancel();
-   return send(res,200,{status:response.ok?'read_access_ok':'read_access_not_confirmed',http_status:response.status,mode:'read_only',message:response.ok?'helloCash Gutscheine lesbar. Keine Gutscheine erstellt.':'Token, Berechtigungen und API-Version prüfen.'});
-  }catch{return send(res,200,{status:'connection_failed',mode:'read_only'});}
+   let errorCode=null;
+   if(!response.ok && response.headers.get('content-type')?.includes('application/json')){
+    try{const data=await response.json();const code=data?.error?.code;if(typeof code==='string'&&['insufficient_scope','forbidden','unauthorized','invalid_token','module_not_enabled','missing_scope','access_denied','invalid_request','feature_not_enabled','permission_denied','invalid_credentials'].includes(code))errorCode=code;}catch{}
+   }else if(response.body)await response.body.cancel();
+   return send(res,200,{status:response.ok?'read_access_ok':'read_access_not_confirmed',http_status:response.status,mode:'read_only',...hints,error_code:errorCode});
+  }catch{return send(res,200,{status:'connection_failed',mode:'read_only',...hints});}
  }
  if(req.method==='GET' && u.pathname==='/')return send(res,200,page,'text/html; charset=utf-8');
  if(req.method==='POST' && u.pathname==='/api/checkout'){
