@@ -111,10 +111,17 @@ createServer(async(req,res)=>{
  // OAuth capability discovery only. No credentials are sent and no client is registered.
  // Password-protected OAuth setup; user explicitly initiates consent with a same-origin POST.
  if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth'){
-  return send(res,200,'<!doctype html><html lang="de"><meta charset="utf-8"><title>helloCash OAuth Test</title><h1>helloCash MCP verbinden</h1><p>Nur Verbindungstest. Bitte bei helloCash Nur lesen wählen. Keine echten Gutscheine.</p><form method="post" action="/api/hellocash/oauth/start"><button>Mit helloCash verbinden</button></form><p><a href="/api/hellocash/oauth/status">Verbindung prüfen</a></p></html>','text/html; charset=utf-8');
+  const nonce=randomBytes(32).toString('base64url');
+  res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",'Set-Cookie':'__Host-hc_oauth_start='+nonce+'; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=600'});
+  return res.end('<!doctype html><html lang="de"><meta charset="utf-8"><title>helloCash OAuth Test</title><h1>helloCash MCP verbinden</h1><p>Nur Verbindungstest. Bitte bei helloCash Nur lesen wählen. Keine echten Gutscheine.</p><form method="post" action="/api/hellocash/oauth/start"><input type="hidden" name="csrf" value="'+nonce+'"><button>Mit helloCash verbinden</button></form><p><a href="/api/hellocash/oauth/status">Verbindung prüfen</a></p></html>');
  }
  if(req.method==='POST'&&u.pathname==='/api/hellocash/oauth/start'){
-  if(req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
+  const origin=req.headers.origin;
+  if(origin&&origin!=='null'&&origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
+  if(!req.headers['content-type']?.startsWith('application/x-www-form-urlencoded'))return send(res,415,{error:'Form required'});
+  const nonce=new URLSearchParams(await body(req)).get('csrf')||'';
+  const cookie=(req.headers.cookie||'').split(';').map(x=>x.trim()).find(x=>x.startsWith('__Host-hc_oauth_start='))?.slice('__Host-hc_oauth_start='.length)||'';
+  if(!/^[A-Za-z0-9_-]{43}$/.test(nonce)||cookie!==nonce)return send(res,403,{error:'OAuth form expired or invalid',message:'Open /api/hellocash/oauth again.'});
   if(hcBusy)return send(res,409,{error:'OAuth setup busy'});
   hcBusy=true;
   try{
@@ -123,7 +130,7 @@ createServer(async(req,res)=>{
    hcPending={state,verifier,expires:Date.now()+600000};
    const auth=new URL('https://myhellocash.com/oauth/authorize');
    auth.search=new URLSearchParams({response_type:'code',client_id:hcClient,redirect_uri:hcCallback,state,code_challenge:createHash('sha256').update(verifier).digest('base64url'),code_challenge_method:'S256',resource:hcResource}).toString();
-   res.writeHead(303,{Location:auth.href,'Set-Cookie':'hc_oauth_state='+state+'; Path=/api/hellocash/oauth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600','Cache-Control':'no-store','Referrer-Policy':'no-referrer'});return res.end();
+   res.writeHead(303,{Location:auth.href,'Set-Cookie':['hc_oauth_state='+state+'; Path=/api/hellocash/oauth/callback; HttpOnly; Secure; SameSite=Lax; Max-Age=600','__Host-hc_oauth_start=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0'],'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});return res.end();
   }catch{return send(res,502,{status:'oauth_client_registration_failed'});}finally{hcBusy=false;}
  }
  if(req.method==='GET'&&u.pathname==='/api/hellocash/oauth/callback'){
