@@ -53,6 +53,16 @@ createServer(async(req,res)=>{
  if(!(req.method==='POST' && u.pathname==='/api/mollie/webhook')&&!authorized(req)){
   res.writeHead(401,{'WWW-Authenticate':'Basic realm="Voucher staging"','Cache-Control':'no-store'});return res.end('Test access required');
  }
+ // Authenticated, read-only helloCash diagnostic. Never return voucher records or tokens.
+ if(req.method==='GET' && u.pathname==='/api/hellocash/check'){
+  const token=process.env.HELLOCASH_API_TOKEN;
+  if(!token)return send(res,200,{status:'not_configured',message:'HELLOCASH_API_TOKEN in Render hinterlegen.'});
+  try{
+   const response=await fetch('https://myhellocash.com/api/v2/vouchers',{method:'GET',headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(10000)});
+   if(response.body)await response.body.cancel();
+   return send(res,200,{status:response.ok?'read_access_ok':'read_access_not_confirmed',http_status:response.status,mode:'read_only',message:response.ok?'helloCash Gutscheine lesbar. Keine Gutscheine erstellt.':'Token, Berechtigungen und API-Version prüfen.'});
+  }catch{return send(res,200,{status:'connection_failed',mode:'read_only'});}
+ }
  if(req.method==='GET' && u.pathname==='/')return send(res,200,page,'text/html; charset=utf-8');
  if(req.method==='POST' && u.pathname==='/api/checkout'){
   if(req.headers.origin!==base.origin)return send(res,403,{error:'Origin not allowed'});
