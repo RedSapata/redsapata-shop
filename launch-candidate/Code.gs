@@ -14,12 +14,14 @@ function url_(k) {
   return v;
 }
 function doGet() {
-  const t=HtmlService.createTemplateFromFile('Shop');
-  t.testMode=mode_()==='test';
-  t.terms=t.testMode?'':url_('SHOP_TERMS_URL');
-  t.privacy=t.testMode?'':url_('SHOP_PRIVACY_URL');
-  return t.evaluate().setTitle('Tanz verschenken | Sonnenstein Loft')
+  return HtmlService.createHtmlOutputFromFile('Shop')
+    .setTitle('Tanz verschenken | Sonnenstein Loft')
     .addMetaTag('viewport','width=device-width, initial-scale=1');
+}
+function getShopConfig() {
+  const mode=mode_();
+  return {mode:mode, terms:mode==='live'?url_('SHOP_TERMS_URL'):'',
+    privacy:mode==='live'?url_('SHOP_PRIVACY_URL'):''};
 }
 function sheet_(mode) {
   const book=SpreadsheetApp.openById(prop_('SHEET_ID'));
@@ -62,6 +64,7 @@ function matches_(p,r) {
 }
 function startVoucherOrder(data) {
   const mode=mode_();
+  if(!data || data.mode!==mode) throw new Error('Shop wurde aktualisiert. Bitte Seite neu laden.');
   key_(mode); const thanks=url_('THANKS_URL');
   if(mode==='live') {url_('SHOP_TERMS_URL');url_('SHOP_PRIVACY_URL');}
   const a=data&&data.amount, msg=data&&data.message, id=data&&data.requestId;
