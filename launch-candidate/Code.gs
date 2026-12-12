@@ -141,8 +141,8 @@ function process_(s,i,r,rows) {
   const options={attachments:[blob],name:'Sonnenstein Loft'};
   if(prop_('TEAM_EMAIL'))options.bcc=prop_('TEAM_EMAIL');
   GmailApp.sendEmail(r[2],(test?'TEST – ':'')+'Dein Gutschein für das Sonnenstein Loft',
-    'Vielen Dank! Im Anhang findest du deinen Gutschein.\n\nGutscheincode: '+r[7]+
-    (test?'\nTEST – nicht einlösbar.':'')+'\n\nRedSapata / Sonnenstein Loft',options);
+    'Vielen Dank! Im Anhang findest du deinen Gutschein.\n\nGutscheincode: '+r[7]+'\nBestellnummer: '+r[0]+
+    (test?'\nTEST – nicht einlösbar.':'')+'\n\nWiderruf: Öffne den Gutschein-Shop und wähle „Vertrag widerrufen“.\n'+(prop_('SHOP_PUBLIC_URL')||ScriptApp.getService().getUrl()||'https://www.sonnensteinloft.at/tanzgutschein')+'\nAlternativ per E-Mail an office@redsapata.com.\n\nRedSapata / Sonnenstein Loft',options);
   r[6]='gesendet';update_(s,i,r);
 }
 function pdf_(r){
